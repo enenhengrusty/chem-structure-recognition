@@ -1,6 +1,6 @@
 [project]
 name = "chem-structure-recognition"
-version = "2.1.0"
+version = "2.1.1"
 description = "Handwritten chemistry lab-note recognition & self-correction workflow plugin with RDKit MW reverse-audit, one-shot stoichiometry+reaction rendering, standalone MCS isomer comparison, and chemistry plugin integration."
 readme = "README.md"
 license = { text = "MIT" }

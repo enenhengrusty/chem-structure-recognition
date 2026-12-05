@@ -1,7 +1,7 @@
 {
   "name": "chem-structure-recognition",
   "displayName": "Chemical Structure Recognition & Self-Correction Suite",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "手写实验笔记与化学结构自纠错工作流：高清局部切片 + RDKit 价态/MW/水合物/游离态反向纠偏 + 一步法投料审计与反应出图 + 自动 MCS 异构体对齐对比 + 静默自然交付，支持联动 chemistry 插件（PubChem / NIST / OPSIN / ORD / 原子守恒）。",
   "logo": "assets/logo.svg",
   "author": {

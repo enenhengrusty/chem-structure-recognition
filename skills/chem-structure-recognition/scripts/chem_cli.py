@@ -1,18 +1,19 @@
 """
-chem_cli.py - Antigravity Chemistry Self-Correction & Preview CLI (v2.1)
-========================================================================
+chem_cli.py - Antigravity Chemistry Self-Correction & Preview CLI (v2.1.1)
+==========================================================================
 Deterministic local Python 3.10+ + RDKit + OpenCV/PIL helper providing:
   1. prep:            EXIF-aware upright rotation, contrast enhancement & high-res tile crops
   2. sanitize:        RDKit valence/Huckel validation, functional motif SMARTS,
                       MW reverse-correction (hydrates/salts/freebase/deltas), and ACS 1996 PNG+SVG previews
-  3. render-reaction: Reaction scheme PNG+SVG rendering, elemental delta & byproduct inference
-  4. compare:         Auto-MCS core alignment, difference highlighting & isomer/formula classification
-  5. audit-table:     One-shot stoichiometry table, limiting-reagent audit & optional reaction/row rendering
+  3. render-reaction: Reaction scheme PNG+SVG rendering, elemental delta & byproduct/redox inference
+  4. compare:         Auto-MCS core alignment, difference highlighting & tautomer/isomer classification
+  5. audit-table:     One-shot stoichiometry table, true limiting-reagent audit & optional reaction/row rendering
   6. stoichiometry:   Quick theoretical yield & >100% solvent/salt anomaly detector
 """
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 import re
@@ -26,6 +27,7 @@ from PIL import Image, ImageOps
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors, rdFMCS, rdMolDescriptors
 from rdkit.Chem.Draw import rdMolDraw2D
+from rdkit.Chem.MolStandardize import rdMolStandardize
 
 # Common hydrate / solvate / salt mass offsets (g/mol)
 COMMON_ADDUCTS: List[Tuple[str, float]] = [
@@ -123,12 +125,13 @@ FUNCTIONAL_MOTIF_SMARTS: Dict[str, str] = {
     "aromatic_aza_n_pyridine_like": "[nX2;r5,r6]",
     "aromatic_nh_pyrrole_like": "[nH;r5,r6]",
     "carboxylic_acid": "[CX3](=O)[OX2H1]",
+    "carboxylate": "[CX3](=O)[O-]",
     "sulfonic_acid": "[SX4](=O)(=O)[OX2H1]",
     "phenol": "[OX2H1][c]",
     "aliphatic_alcohol": "[OX2H1][CX4]",
     "aldehyde": "[CX3H1](=O)[#6]",
     "ketone": "[#6][CX3](=O)[#6]",
-    "ester": "[#6][CX3](=O)[OX2][#6]",
+    "ester": "[#6][CX3](=O)[OX2][#6;!$(C=O)]",
     "amide": "[NX3][CX3](=O)[#6]",
     "boc_group": "[NX3,OX2]C(=O)OC(C)(C)C",
     "carbamate": "[NX3][CX3](=O)[OX2][#6]",
@@ -157,6 +160,19 @@ FUNCTIONAL_MOTIF_SMARTS: Dict[str, str] = {
     "hydrazine_or_hydrazide": "[NX3][NX3]",
 }
 
+# Common counterions & solvates (canonical SMILES) to avoid mistaking counterions for parent
+COMMON_COUNTERIONS_OR_SOLVATES = {
+    "Cl", "[Cl-]", "Br", "[Br-]", "I", "[I-]", "F", "[F-]",
+    "[Na+]", "[K+]", "[Li+]", "[NH4+]", "N", "O",
+    "CC(=O)O", "CC(=O)[O-]",
+    "O=C(O)C(F)(F)F", "O=C([O-])C(F)(F)F",
+    "CS(=O)(=O)O", "CS(=O)(=O)[O-]",
+    "Cc1ccc(S(=O)(=O)O)cc1", "Cc1ccc(S(=O)(=O)[O-])cc1",
+    "O=S(=O)(O)O", "O=S(=O)([O-])O", "O=S(=O)([O-])[O-]",
+    "O=C(O)C(=O)O", "O=C([O-])C(=O)O",
+    "CS(C)=O", "CN(C)C=O", "CO", "CCO", "ClCCl", "CCOC(C)=O", "C1CCOC1",
+}
+
 # Common small-molecule byproduct element counts for reaction delta inference
 COMMON_BYPRODUCTS: List[Tuple[str, Dict[str, int]]] = [
     ("H2O", {"H": 2, "O": 1}),
@@ -179,14 +195,78 @@ COMMON_BYPRODUCTS: List[Tuple[str, Dict[str, int]]] = [
     ("NaBr", {"Na": 1, "Br": 1}),
 ]
 
+WINDOWS_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+RESERVED_PREP_STEMS = {
+    "upright",
+    "enhanced",
+    "top_half",
+    "bottom_half",
+    "quad_tl",
+    "quad_tr",
+    "quad_bl",
+    "quad_br",
+}
+
+_UNCHARGER = rdMolStandardize.Uncharger()
+_TAUTOMER_ENUM = rdMolStandardize.TautomerEnumerator()
+
 
 def _to_posix(path: Path) -> str:
     return path.resolve().as_posix()
 
 
 def _safe_filename(name: str, default: str = "item") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip()).strip("._-")
-    return cleaned or default
+    raw = str(name).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if not cleaned:
+        cleaned = default
+    if cleaned != raw:
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:6]
+        cleaned = f"{cleaned}_{digest}"
+    if cleaned.split(".")[0].upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def _parse_num(
+    val: Any,
+    field_name: str,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> Tuple[Optional[float], Optional[str]]:
+    if val is None:
+        return None, None
+    if isinstance(val, bool):
+        return None, f"Invalid numeric value for '{field_name}': boolean is not allowed."
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None, f"Invalid numeric value for '{field_name}': {val!r}"
+    if not math.isfinite(num):
+        return None, f"Invalid numeric value for '{field_name}': must be finite (got {val!r})."
+    if positive and num <= 0:
+        return None, f"Invalid value for '{field_name}': must be > 0 (got {num})."
+    if non_negative and num < 0:
+        return None, f"Invalid value for '{field_name}': must be >= 0 (got {num})."
+    return num, None
+
+
+def _parse_smiles(smiles: Any) -> Tuple[Optional[Chem.Mol], Optional[str]]:
+    if not isinstance(smiles, str) or not smiles.strip():
+        return None, "Empty or non-string SMILES is not allowed."
+    mol = Chem.MolFromSmiles(smiles.strip())
+    if mol is None or mol.GetNumAtoms() == 0:
+        return None, f"Chem.MolFromSmiles failed to parse non-empty molecule: {smiles!r}"
+    try:
+        Chem.SanitizeMol(mol)
+    except Exception as exc:
+        return None, f"Sanitization / valence error: {exc}"
+    return mol, None
 
 
 def detect_functional_motifs(mol: Chem.Mol) -> List[str]:
@@ -198,10 +278,48 @@ def detect_functional_motifs(mol: Chem.Mol) -> List[str]:
     return found
 
 
+def _inspect_fragments(mol: Chem.Mol) -> Tuple[Optional[str], Optional[float], List[Dict[str, Any]]]:
+    frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
+    if len(frags) <= 1:
+        return None, None, []
+
+    candidates: List[Dict[str, Any]] = []
+    non_counterions: List[Tuple[Chem.Mol, str, float]] = []
+    all_frags: List[Tuple[Chem.Mol, str, float]] = []
+
+    for frag in frags:
+        try:
+            Chem.SanitizeMol(frag)
+        except Exception:
+            pass
+        raw_smi = Chem.MolToSmiles(frag, isomericSmiles=True)
+        raw_mw = Descriptors.MolWt(frag)
+        candidates.append({"smiles": raw_smi, "mw": raw_mw, "neutralized": False})
+        all_frags.append((frag, raw_smi, raw_mw))
+
+        try:
+            u_frag = _UNCHARGER.uncharge(frag)
+            Chem.SanitizeMol(u_frag)
+            u_smi = Chem.MolToSmiles(u_frag, isomericSmiles=True)
+            u_mw = Descriptors.MolWt(u_frag)
+            if u_smi != raw_smi:
+                candidates.append({"smiles": u_smi, "mw": u_mw, "neutralized": True})
+        except Exception:
+            u_smi = raw_smi
+
+        if raw_smi not in COMMON_COUNTERIONS_OR_SOLVATES and u_smi not in COMMON_COUNTERIONS_OR_SOLVATES:
+            non_counterions.append((frag, raw_smi, raw_mw))
+
+    pool = non_counterions if non_counterions else all_frags
+    parent_mol, parent_smi, parent_mw = max(pool, key=lambda t: (t[0].GetNumHeavyAtoms(), t[2]))
+    return parent_smi, parent_mw, candidates
+
+
 def audit_mw_against_note(
     calc_mw: float,
     note_mw: float,
     parent_mw: Optional[float] = None,
+    fragment_candidates: Optional[List[Dict[str, Any]]] = None,
 ) -> dict:
     diff = round(note_mw - calc_mw, 4)
     abs_diff = abs(diff)
@@ -222,6 +340,18 @@ def audit_mw_against_note(
             "手写 MW 与主片段游离态 (freebase/parent) 一致，而输入 SMILES 含反离子或溶剂合物。"
         )
         return result
+
+    if fragment_candidates:
+        for cand in fragment_candidates:
+            if abs(cand["mw"] - note_mw) <= 0.08:
+                result["status"] = "FREEBASE_VS_SALT_MATCH"
+                result["parent_mw"] = round(parent_mw, 3) if parent_mw is not None else round(cand["mw"], 3)
+                result["matched_fragment_smiles"] = cand["smiles"]
+                result["matched_fragment_mw"] = round(cand["mw"], 3)
+                result["message"] = (
+                    "手写 MW 与多片段体系中的某一主片段/中和游离态一致，而输入 SMILES 含反离子或溶剂合物。"
+                )
+                return result
 
     adduct_hits = []
     for label, offset in COMMON_ADDUCTS:
@@ -319,10 +449,15 @@ def prep_image(
     if not src.is_file():
         return {"error": f"Image file not found: {img_path}"}
 
+    try:
+        with Image.open(src) as opened:
+            img = ImageOps.exif_transpose(opened).convert("RGB")
+    except Exception as exc:
+        return {"error": f"Failed to open/decode image: {exc}"}
+
     dst_dir = Path(out_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    img = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
     if rotate_deg in (90, 180, 270):
         img = img.rotate(rotate_deg, expand=True)
 
@@ -360,10 +495,12 @@ def prep_image(
         if len(parts) != 4:
             return {"error": "custom_crop must be x1,y1,x2,y2 (normalized 0..1)"}
         x1, y1, x2, y2 = parts
-        if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+        if not all(math.isfinite(v) for v in parts) or not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
             return {"error": "custom_crop coordinates must satisfy 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1"}
         box = (int(w * x1), int(h * y1), int(w * x2), int(h * y2))
         safe_crop_name = _safe_filename(crop_name, "custom_crop")
+        if crop_name.strip().lower() in RESERVED_PREP_STEMS or safe_crop_name.lower() in RESERVED_PREP_STEMS:
+            safe_crop_name = f"crop_{safe_crop_name}"
         cropped = img.crop(box)
         crop_path = dst_dir / f"{safe_crop_name}.png"
         cropped.save(crop_path)
@@ -400,31 +537,20 @@ def sanitize_structure(
     width: int = 420,
     height: int = 280,
 ) -> dict:
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return {
-            "valid": False,
-            "error": f"Chem.MolFromSmiles failed to parse SMILES: {smiles}",
-        }
+    mol, err = _parse_smiles(smiles)
+    if err or mol is None:
+        return {"valid": False, "error": err or "Invalid SMILES"}
 
-    try:
-        Chem.SanitizeMol(mol)
-    except Exception as exc:
-        return {
-            "valid": False,
-            "error": f"Sanitization / valence error: {exc}",
-        }
+    if note_mw is not None:
+        note_mw_val, mw_err = _parse_num(note_mw, "note_mw", positive=True)
+        if mw_err:
+            return {"valid": False, "error": mw_err}
+    else:
+        note_mw_val = None
 
     mw_raw = Descriptors.MolWt(mol)
     chiral = Chem.FindMolChiralCenters(mol, includeUnassigned=True)
-
-    frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
-    parent_mw: Optional[float] = None
-    parent_smiles: Optional[str] = None
-    if len(frags) > 1:
-        parent_mol = max(frags, key=lambda m: (m.GetNumHeavyAtoms(), Descriptors.MolWt(m)))
-        parent_mw = Descriptors.MolWt(parent_mol)
-        parent_smiles = Chem.MolToSmiles(parent_mol, isomericSmiles=True)
+    parent_smiles, parent_mw, fragment_candidates = _inspect_fragments(mol)
 
     res: Dict[str, Any] = {
         "valid": True,
@@ -448,8 +574,13 @@ def sanitize_structure(
         res["parent_smiles"] = parent_smiles
         res["parent_mw"] = round(parent_mw, 3)
 
-    if note_mw is not None:
-        res["mw_audit"] = audit_mw_against_note(mw_raw, note_mw, parent_mw=parent_mw)
+    if note_mw_val is not None:
+        res["mw_audit"] = audit_mw_against_note(
+            mw_raw,
+            note_mw_val,
+            parent_mw=parent_mw,
+            fragment_candidates=fragment_candidates,
+        )
 
     if out_dir:
         res.update(_render_mol_previews(mol, Path(out_dir), name, width=width, height=height))
@@ -460,32 +591,32 @@ def sanitize_structure(
 def _sum_elements(smiles_list: List[str]) -> Counter:
     total: Counter = Counter()
     for smi in smiles_list:
-        m = Chem.MolFromSmiles(smi)
-        if m is None:
-            raise ValueError(f"Invalid SMILES in reaction: {smi}")
-        Chem.SanitizeMol(m)
+        m, err = _parse_smiles(smi)
+        if err or m is None:
+            raise ValueError(err or f"Invalid SMILES in reaction: {smi}")
         m_h = Chem.AddHs(m)
         for atom in m_h.GetAtoms():
             total[atom.GetSymbol()] += 1
     return total
 
 
+def infer_redox_change(delta: Dict[str, int]) -> Optional[str]:
+    if delta == {"H": -2}:
+        return "oxidation (-H2)"
+    if delta == {"H": 2}:
+        return "reduction (+H2)"
+    if delta == {"O": 1}:
+        return "oxidation (+O)"
+    return None
+
+
 def infer_reaction_byproducts(delta: Dict[str, int]) -> List[str]:
     if not delta:
         return ["balanced (0 net delta)"]
 
-    # Lost species = -delta (reactant - product)
     lost = {el: -cnt for el, cnt in delta.items() if cnt != 0}
     matches: List[str] = []
 
-    if lost == {"H": 2}:
-        return ["oxidation (-H2)"]
-    if lost == {"H": -2}:
-        return ["reduction (+H2)"]
-    if lost == {"O": -1}:
-        return ["oxidation (+O)"]
-
-    # 1x or 2x single byproduct
     for label, counts in COMMON_BYPRODUCTS:
         for mult in (1, 2):
             scaled = {el: cnt * mult for el, cnt in counts.items()}
@@ -495,7 +626,6 @@ def infer_reaction_byproducts(delta: Dict[str, int]) -> List[str]:
     if matches:
         return matches
 
-    # 2-species simple combinations (e.g., H2O + Me2NH, H2O + HCl, 2*H2O + Me2NH)
     for i, (l1, c1) in enumerate(COMMON_BYPRODUCTS):
         for l2, c2 in COMMON_BYPRODUCTS[i:]:
             for m1 in (1, 2):
@@ -525,8 +655,7 @@ def render_reaction(
     try:
         r_elems = _sum_elements(reactants)
         p_elems = _sum_elements(products)
-        if agents:
-            _sum_elements(agents)
+        a_elems = _sum_elements(agents) if agents else Counter()
         rxn_smarts = f"{'.'.join(reactants)}>{'.'.join(agents)}>{'.'.join(products)}"
         rxn = AllChem.ReactionFromSmarts(rxn_smarts, useSmiles=True)
         if rxn is None:
@@ -564,7 +693,7 @@ def render_reaction(
         svg_text = svg_text[idx:]
     svg_path.write_text(svg_text, encoding="utf-8")
 
-    return {
+    result: Dict[str, Any] = {
         "valid": True,
         "reaction_smiles": rxn_smarts,
         "preview_png": _to_posix(png_path),
@@ -572,6 +701,24 @@ def render_reaction(
         "element_delta_product_minus_reactant": delta,
         "likely_byproducts": infer_reaction_byproducts(delta),
     }
+    redox = infer_redox_change(delta)
+    if redox:
+        result["redox_change"] = redox
+
+    if agents:
+        ra_elems = r_elems + a_elems
+        delta_agents = {}
+        for el in sorted(set(ra_elems) | set(p_elems)):
+            diff = p_elems[el] - ra_elems[el]
+            if diff != 0:
+                delta_agents[el] = diff
+        result["element_delta_including_agents"] = delta_agents
+        result["likely_byproducts_including_agents"] = infer_reaction_byproducts(delta_agents)
+        redox_agents = infer_redox_change(delta_agents)
+        if redox_agents:
+            result["redox_change_including_agents"] = redox_agents
+
+    return result
 
 
 def compare_structures(
@@ -588,13 +735,9 @@ def compare_structures(
 
     mols: List[Chem.Mol] = []
     for idx, smi in enumerate(smiles_list):
-        m = Chem.MolFromSmiles(smi)
-        if m is None:
-            return {"valid": False, "error": f"Invalid SMILES at index {idx}: {smi}"}
-        try:
-            Chem.SanitizeMol(m)
-        except Exception as exc:
-            return {"valid": False, "error": f"Sanitization error at index {idx}: {exc}"}
+        m, err = _parse_smiles(smi)
+        if err or m is None:
+            return {"valid": False, "error": f"Invalid SMILES at index {idx}: {err}"}
         mols.append(m)
 
     final_labels: List[str] = []
@@ -606,9 +749,14 @@ def compare_structures(
 
     template: Optional[Chem.Mol] = None
     mcs_smarts: Optional[str] = None
-    if align_core:
-        template = Chem.MolFromSmiles(align_core) or Chem.MolFromSmarts(align_core)
-        mcs_smarts = align_core
+    if align_core is not None:
+        core_str = align_core.strip()
+        if not core_str:
+            return {"valid": False, "error": "Invalid align_core: empty string."}
+        template = Chem.MolFromSmiles(core_str) or Chem.MolFromSmarts(core_str)
+        if template is None or template.GetNumAtoms() == 0:
+            return {"valid": False, "error": f"Invalid align_core SMILES/SMARTS: {align_core}"}
+        mcs_smarts = core_str
     else:
         mcs = rdFMCS.FindMCS(
             mols,
@@ -621,6 +769,7 @@ def compare_structures(
             template = Chem.MolFromSmarts(mcs_smarts)
 
     highlight_atoms: List[List[int]] = []
+    aligned_flags: List[bool] = []
     if template is not None:
         try:
             AllChem.Compute2DCoords(template)
@@ -641,26 +790,41 @@ def compare_structures(
                     aligned = False
         if not aligned:
             AllChem.Compute2DCoords(m)
-        if matched_set:
-            diff_atoms = [a.GetIdx() for a in m.GetAtoms() if a.GetIdx() not in matched_set]
-        else:
-            diff_atoms = []
+        diff_atoms = [a.GetIdx() for a in m.GetAtoms() if a.GetIdx() not in matched_set] if matched_set else []
         highlight_atoms.append(diff_atoms)
+        aligned_flags.append(aligned)
 
-    canon_smiles_list = [Chem.MolToSmiles(m, isomericSmiles=True) for m in mols]
+    canon_iso = [Chem.MolToSmiles(m, isomericSmiles=True) for m in mols]
+    canon_flat = [Chem.MolToSmiles(m, isomericSmiles=False) for m in mols]
     formulas = [rdMolDescriptors.CalcMolFormula(m) for m in mols]
     inchikeys = [Chem.MolToInchiKey(m) for m in mols]
-    connectivity_keys = [ik.split("-")[0] for ik in inchikeys]
 
-    if len(set(canon_smiles_list)) == 1:
+    if len(set(canon_iso)) == 1:
         relationship = "IDENTICAL"
     elif len(set(formulas)) == 1:
-        relationship = "STEREOISOMERS" if len(set(connectivity_keys)) == 1 else "ISOMERS"
+        if len(set(canon_flat)) == 1:
+            relationship = "STEREOISOMERS"
+        else:
+            has_dummy = any(any(a.GetAtomicNum() == 0 for a in m.GetAtoms()) for m in mols)
+            is_tautomer = False
+            if not has_dummy:
+                try:
+                    taut_smiles = [
+                        Chem.MolToSmiles(_TAUTOMER_ENUM.Canonicalize(m), isomericSmiles=False)
+                        for m in mols
+                    ]
+                    if len(set(taut_smiles)) == 1:
+                        is_tautomer = True
+                except Exception:
+                    is_tautomer = False
+            relationship = "TAUTOMERS" if is_tautomer else "ISOMERS"
     else:
         relationship = "DIFFERENT_FORMULA"
 
     candidates = []
-    for label, m, csmi, form, ik in zip(final_labels, mols, canon_smiles_list, formulas, inchikeys):
+    for label, m, csmi, form, ik, aln, diffs in zip(
+        final_labels, mols, canon_iso, formulas, inchikeys, aligned_flags, highlight_atoms
+    ):
         candidates.append({
             "label": label,
             "canon_smiles": csmi,
@@ -670,6 +834,8 @@ def compare_structures(
             "logp": round(Descriptors.MolLogP(m), 2),
             "tpsa": round(Descriptors.TPSA(m), 2),
             "inchikey": ik,
+            "aligned": aln,
+            "diff_atom_indices": diffs,
         })
 
     result: Dict[str, Any] = {
@@ -678,6 +844,10 @@ def compare_structures(
         "mcs_smarts": mcs_smarts,
         "candidates": candidates,
     }
+    if not all(aligned_flags):
+        result["alignment_warning"] = (
+            "One or more structures could not be aligned to a shared core (>=3 atoms); 2D coordinates generated independently."
+        )
 
     if out_dir:
         dst_dir = Path(out_dir)
@@ -737,6 +907,10 @@ def _evaluate_yield_message(yp: float) -> Tuple[Optional[str], Optional[str]]:
     return ("status", f"产率处于合理合成区间 ({yp}%)。")
 
 
+def _format_theo_g(val: float) -> float:
+    return round(val, 6) if 0 < val < 0.01 else round(val, 4)
+
+
 def audit_table(
     payload: dict,
     out_dir: Optional[str] = None,
@@ -750,32 +924,60 @@ def audit_table(
       "solvent_vol_ml": 15.0,
       "actual_product_g": null,  # or actual_product_mg
       "rows": [
-        {"role": "reactant", "name": "S1", "smiles": "...", "note_mw": 123.16, "eq": 1.0, "mass_mg": 560.89},
-        {"role": "reactant", "name": "S2", "smiles": "...", "note_mw": 193.23, "eq": 1.0, "mass_mg": 880.0},
-        {"role": "product",  "name": "P",  "smiles": "...", "eq": 1.0}
+        {"role": "reactant", "name": "S1", "smiles": "...", "note_mw": 123.16, "eq": 1.0, "stoich": 1.0, "mass_mg": 560.89},
+        {"role": "reactant", "name": "S2", "smiles": "...", "note_mw": 193.23, "eq": 1.0, "stoich": 1.0, "mass_mg": 880.0},
+        {"role": "product",  "name": "P",  "smiles": "...", "eq": 1.0, "stoich": 1.0}
       ]
     }
     """
     rows = payload.get("rows", [])
     ref_name = payload.get("ref_name")
-    if not rows:
+    if not isinstance(rows, list) or not rows:
         return {"error": "Payload must contain non-empty 'rows' list."}
+
+    solvent_vol_ml, sol_err = _parse_num(payload.get("solvent_vol_ml"), "solvent_vol_ml", positive=True)
+    if sol_err:
+        return {"error": sol_err}
+    top_actual_g, tag_err = _parse_num(payload.get("actual_product_g"), "actual_product_g", non_negative=True)
+    if tag_err:
+        return {"error": tag_err}
+    top_actual_mg, tamg_err = _parse_num(payload.get("actual_product_mg"), "actual_product_mg", non_negative=True)
+    if tamg_err:
+        return {"error": tamg_err}
 
     enriched: List[Dict[str, Any]] = []
     parsed_mols: List[Optional[Chem.Mol]] = []
 
     for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            return {"error": f"Row {idx} must be a JSON object."}
         item = dict(row)
+        row_label = item.get("name", idx)
+
+        eq_val, eq_err = _parse_num(item.get("eq", 1.0), f"rows[{row_label}].eq", positive=True)
+        if eq_err or eq_val is None:
+            return {"error": eq_err or "Invalid eq"}
+
+        stoich_val, st_err = _parse_num(item.get("stoich", 1.0), f"rows[{row_label}].stoich", positive=True)
+        if st_err or stoich_val is None:
+            return {"error": st_err or "Invalid stoich"}
+
+        purity_val, pur_err = _parse_num(item.get("purity", 1.0), f"rows[{row_label}].purity", positive=True)
+        if pur_err or purity_val is None:
+            return {"error": pur_err or "Invalid purity"}
+        if purity_val > 1.0:
+            return {"error": f"Invalid purity for '{row_label}': {purity_val}. Must be in (0, 1], e.g. 0.95 for 95%."}
+
+        note_mw_val, nmw_err = _parse_num(item.get("note_mw"), f"rows[{row_label}].note_mw", positive=True)
+        if nmw_err:
+            return {"error": nmw_err}
+
         smi = item.get("smiles")
         mol_obj: Optional[Chem.Mol] = None
-        if smi:
-            mol_obj = Chem.MolFromSmiles(smi)
-            if mol_obj is None:
-                return {"error": f"Invalid SMILES in row {item.get('name', idx)}: {smi}"}
-            try:
-                Chem.SanitizeMol(mol_obj)
-            except Exception as exc:
-                return {"error": f"Sanitization error in row {item.get('name', idx)}: {exc}"}
+        if smi is not None:
+            mol_obj, smi_err = _parse_smiles(smi)
+            if smi_err or mol_obj is None:
+                return {"error": f"Invalid SMILES in row {row_label}: {smi_err}"}
             rd_mw = Descriptors.MolWt(mol_obj)
             item["canon_smiles"] = Chem.MolToSmiles(mol_obj, isomericSmiles=True)
             item["rdkit_mw"] = round(rd_mw, 3)
@@ -785,108 +987,135 @@ def audit_table(
             item["hbd"] = Descriptors.NumHDonors(mol_obj)
             item["hba"] = Descriptors.NumHAcceptors(mol_obj)
             item["functional_motifs"] = detect_functional_motifs(mol_obj)
-            if item.get("note_mw") is not None:
-                frags = Chem.GetMolFrags(mol_obj, asMols=True, sanitizeFrags=False)
-                p_mw = None
-                if len(frags) > 1:
-                    p_mol = max(frags, key=lambda m: (m.GetNumHeavyAtoms(), Descriptors.MolWt(m)))
-                    p_mw = Descriptors.MolWt(p_mol)
-                item["mw_audit"] = audit_mw_against_note(rd_mw, float(item["note_mw"]), parent_mw=p_mw)
+            if note_mw_val is not None:
+                _, p_mw, frag_cands = _inspect_fragments(mol_obj)
+                item["mw_audit"] = audit_mw_against_note(
+                    rd_mw,
+                    note_mw_val,
+                    parent_mw=p_mw,
+                    fragment_candidates=frag_cands,
+                )
         else:
             item["rdkit_mw"] = None
 
-        purity = float(item.get("purity", 1.0))
-        mw_for_mass = item["rdkit_mw"] or (float(item["note_mw"]) if item.get("note_mw") is not None else None)
-        mass_mg: Optional[float] = None
+        mw_for_mass = item["rdkit_mw"] or note_mw_val
 
-        if item.get("mass_mg") is not None:
-            mass_mg = float(item["mass_mg"]) * purity
-        elif item.get("mass_g") is not None:
-            mass_mg = float(item["mass_g"]) * 1000.0 * purity
-        elif item.get("vol_ml") is not None and item.get("density") is not None:
-            mass_mg = float(item["vol_ml"]) * float(item["density"]) * 1000.0 * purity
-        elif item.get("vol_ul") is not None and item.get("density") is not None:
-            mass_mg = float(item["vol_ul"]) * float(item["density"]) * purity
-        elif item.get("mmol") is not None and mw_for_mass is not None:
-            mass_mg = float(item["mmol"]) * float(mw_for_mass) * purity
-        elif item.get("molarity_M") is not None and mw_for_mass is not None:
-            vol_ml = None
-            if item.get("vol_ml") is not None:
-                vol_ml = float(item["vol_ml"])
-            elif item.get("vol_ul") is not None:
-                vol_ml = float(item["vol_ul"]) / 1000.0
-            if vol_ml is not None:
-                mass_mg = float(item["molarity_M"]) * vol_ml * float(mw_for_mass) * purity
+        mass_mg_in, e1 = _parse_num(item.get("mass_mg"), f"rows[{row_label}].mass_mg", non_negative=True)
+        mass_g_in, e2 = _parse_num(item.get("mass_g"), f"rows[{row_label}].mass_g", non_negative=True)
+        vol_ml_in, e3 = _parse_num(item.get("vol_ml"), f"rows[{row_label}].vol_ml", non_negative=True)
+        vol_ul_in, e4 = _parse_num(item.get("vol_ul"), f"rows[{row_label}].vol_ul", non_negative=True)
+        density_in, e5 = _parse_num(item.get("density"), f"rows[{row_label}].density", positive=True)
+        mmol_in, e6 = _parse_num(item.get("mmol"), f"rows[{row_label}].mmol", non_negative=True)
+        molarity_in, e7 = _parse_num(item.get("molarity_M"), f"rows[{row_label}].molarity_M", non_negative=True)
+        for err_msg in (e1, e2, e3, e4, e5, e6, e7):
+            if err_msg:
+                return {"error": err_msg}
+
+        mass_mg: Optional[float] = None
+        actual_mmol: Optional[float] = None
+
+        if mass_mg_in is not None:
+            mass_mg = mass_mg_in * purity_val
+        elif mass_g_in is not None:
+            mass_mg = mass_g_in * 1000.0 * purity_val
+        elif vol_ml_in is not None and density_in is not None:
+            mass_mg = vol_ml_in * density_in * 1000.0 * purity_val
+        elif vol_ul_in is not None and density_in is not None:
+            mass_mg = vol_ul_in * density_in * purity_val
+        elif mmol_in is not None:
+            actual_mmol = mmol_in * purity_val
+            if mw_for_mass is not None:
+                mass_mg = actual_mmol * mw_for_mass
+        elif molarity_in is not None:
+            v_ml = vol_ml_in if vol_ml_in is not None else (vol_ul_in / 1000.0 if vol_ul_in is not None else None)
+            if v_ml is not None:
+                actual_mmol = molarity_in * v_ml * purity_val
+                if mw_for_mass is not None:
+                    mass_mg = actual_mmol * mw_for_mass
+
+        if actual_mmol is None and mass_mg is not None and mw_for_mass is not None:
+            actual_mmol = mass_mg / mw_for_mass
 
         item["effective_mass_mg"] = round(mass_mg, 4) if mass_mg is not None else None
-        if mass_mg is not None and mw_for_mass:
-            item["actual_mmol_rdkit"] = round(mass_mg / float(mw_for_mass), 4)
-        elif item.get("mmol") is not None:
-            item["actual_mmol_rdkit"] = round(float(item["mmol"]) * purity, 4)
+        if actual_mmol is not None:
+            item["actual_mmol_rdkit"] = round(actual_mmol, 4)
+        item["_eq"] = eq_val
+        item["_stoich"] = stoich_val
+        item["_actual_mmol_raw"] = actual_mmol
+        item["_note_mw_val"] = note_mw_val
 
         parsed_mols.append(mol_obj)
         enriched.append(item)
 
-    ref_row = None
-    if ref_name:
-        for item in enriched:
+    measured_reactants: List[Tuple[int, Dict[str, Any]]] = [
+        (idx, it)
+        for idx, it in enumerate(enriched)
+        if it.get("role") == "reactant" and it.get("_actual_mmol_raw") is not None
+    ]
+    if not measured_reactants:
+        return {
+            "error": "No reactant with computable mmol found (provide mass/volume+density with MW, or mmol/molarity_M+volume)."
+        }
+
+    true_lim_idx, true_lim_row = min(
+        measured_reactants,
+        key=lambda pair: pair[1]["_actual_mmol_raw"] / pair[1]["_stoich"],
+    )
+    n_lim_rdkit = true_lim_row["_actual_mmol_raw"] / true_lim_row["_stoich"]
+
+    ref_idx: Optional[int] = None
+    ref_row: Optional[Dict[str, Any]] = None
+    if ref_name is not None:
+        for idx, item in enumerate(enriched):
             if item.get("name") == ref_name:
+                ref_idx = idx
                 ref_row = item
                 break
         if ref_row is None:
             return {"error": f"Reference row '{ref_name}' not found in rows."}
+        if ref_row.get("_actual_mmol_raw") is None:
+            if ref_row.get("effective_mass_mg") is not None:
+                return {"error": f"Reference row '{ref_name}' has mass but no MW (provide 'smiles' or 'note_mw')."}
+            return {"error": f"Reference row '{ref_name}' has no measurable quantity (mass/volume+density/mmol/molarity)."}
     else:
-        reactant_candidates = [
-            it for it in enriched
-            if it.get("role") == "reactant" and it.get("actual_mmol_rdkit") is not None
-        ]
-        if reactant_candidates:
-            ref_row = min(
-                reactant_candidates,
-                key=lambda it: it["actual_mmol_rdkit"] / max(float(it.get("eq", 1.0)), 1e-9),
-            )
-            ref_name = ref_row.get("name")
-        else:
-            return {"error": "No ref_name provided and no reactant with measurable quantity found."}
+        ref_idx = true_lim_idx
+        ref_row = true_lim_row
+        ref_name = ref_row.get("name")
 
-    if ref_row["effective_mass_mg"] is None and ref_row.get("actual_mmol_rdkit") is None:
-        return {"error": f"Reference row '{ref_name}' has no mass/volume+density/mmol."}
-
-    ref_eq = float(ref_row.get("eq", 1.0))
-    ref_note_mw = float(ref_row["note_mw"]) if ref_row.get("note_mw") else ref_row["rdkit_mw"]
+    ref_eq = ref_row["_eq"]
+    ref_stoich = ref_row["_stoich"]
+    ref_note_mw = ref_row["_note_mw_val"] or ref_row["rdkit_mw"]
     ref_rd_mw = ref_row["rdkit_mw"] or ref_note_mw
 
     if ref_row["effective_mass_mg"] is not None and ref_note_mw and ref_rd_mw:
         n_base_note = (ref_row["effective_mass_mg"] / ref_note_mw) / ref_eq
         n_base_rdkit = (ref_row["effective_mass_mg"] / ref_rd_mw) / ref_eq
     else:
-        n_base_rdkit = float(ref_row["actual_mmol_rdkit"]) / ref_eq
+        n_base_rdkit = ref_row["_actual_mmol_raw"] / ref_eq
         n_base_note = n_base_rdkit
 
-    # Check if another reactant is actually limiting (>2% lower than declared ref)
+    ref_stoich_base = ref_row["_actual_mmol_raw"] / ref_stoich
     limiting_reagent_warning: Optional[str] = None
-    measured_reactants = [
-        it for it in enriched
-        if it.get("role") == "reactant" and it.get("actual_mmol_rdkit") is not None
-    ]
-    if measured_reactants:
-        true_lim = min(
-            measured_reactants,
-            key=lambda it: it["actual_mmol_rdkit"] / max(float(it.get("eq", 1.0)), 1e-9),
+    if true_lim_idx != ref_idx and n_lim_rdkit < ref_stoich_base * 0.999:
+        limiting_reagent_warning = (
+            f"注意：实际限制性试剂为 '{true_lim_row.get('name')}' "
+            f"(1 stoich 折算 {round(n_lim_rdkit, 4)} mmol)，低于基准 '{ref_name}' "
+            f"({round(ref_stoich_base, 4)} mmol)；理论产量已自动按真实限制性试剂核算。"
         )
-        true_lim_base = true_lim["actual_mmol_rdkit"] / max(float(true_lim.get("eq", 1.0)), 1e-9)
-        if true_lim.get("name") != ref_name and true_lim_base < n_base_rdkit * 0.98:
-            limiting_reagent_warning = (
-                f"注意：实际限制性试剂为 '{true_lim.get('name')}' "
-                f"(1 eq 折算 {round(true_lim_base, 4)} mmol)，低于基准 '{ref_name}' "
-                f"({round(n_base_rdkit, 4)} mmol)。"
-            )
 
+    product_count = sum(1 for it in enriched if it.get("role") == "product")
+    used_filenames: Counter = Counter()
     audited_rows = []
     theoretical_products = []
+    yield_note: Optional[str] = None
+
     for idx, item in enumerate(enriched):
-        eq = float(item.get("eq", 1.0))
-        mw_note = float(item["note_mw"]) if item.get("note_mw") else item["rdkit_mw"]
+        eq = item.pop("_eq")
+        stoich = item.pop("_stoich")
+        item.pop("_actual_mmol_raw", None)
+        note_mw_val = item.pop("_note_mw_val", None)
+
+        mw_note = note_mw_val or item["rdkit_mw"]
         mw_rd = item["rdkit_mw"] or mw_note
 
         if mw_note is not None:
@@ -907,29 +1136,43 @@ def audit_table(
             item["written_vs_expected_note_rel_pct"] = round(rel_pct, 3)
 
         if out_dir and render_each and parsed_mols[idx] is not None:
-            row_name = item.get("name") or f"row_{idx + 1}"
-            item.update(_render_mol_previews(parsed_mols[idx], Path(out_dir), str(row_name)))
+            raw_row_name = str(item.get("name") or f"row_{idx + 1}")
+            base_stem = _safe_filename(raw_row_name, f"row_{idx + 1}")
+            used_filenames[base_stem] += 1
+            unique_stem = base_stem if used_filenames[base_stem] == 1 else f"{base_stem}_{used_filenames[base_stem]}"
+            item.update(_render_mol_previews(parsed_mols[idx], Path(out_dir), unique_stem))
 
         if item.get("role") == "product" and mw_rd is not None:
-            theo_mg = n_base_rdkit * eq * mw_rd
-            theo_g = theo_mg / 1000.0
+            theo_mg_raw = n_lim_rdkit * stoich * mw_rd
+            theo_g_raw = theo_mg_raw / 1000.0
             prod_summary: Dict[str, Any] = {
                 "name": item.get("name"),
-                "theoretical_100pct_mg": round(theo_mg, 2),
-                "theoretical_100pct_g": round(theo_g, 4),
+                "theoretical_100pct_mg": round(theo_mg_raw, 4) if theo_mg_raw < 10 else round(theo_mg_raw, 2),
+                "theoretical_100pct_g": _format_theo_g(theo_g_raw),
             }
-            actual_g: Optional[float] = None
-            if item.get("actual_g") is not None:
-                actual_g = float(item["actual_g"])
-            elif item.get("actual_mg") is not None:
-                actual_g = float(item["actual_mg"]) / 1000.0
-            elif payload.get("actual_product_g") is not None:
-                actual_g = float(payload["actual_product_g"])
-            elif payload.get("actual_product_mg") is not None:
-                actual_g = float(payload["actual_product_mg"]) / 1000.0
 
-            if actual_g is not None and theo_g > 0:
-                yp = round((actual_g / theo_g) * 100.0, 2)
+            row_ag, e_ag = _parse_num(item.get("actual_g"), f"rows[{item.get('name')}].actual_g", non_negative=True)
+            row_amg, e_amg = _parse_num(item.get("actual_mg"), f"rows[{item.get('name')}].actual_mg", non_negative=True)
+            if e_ag or e_amg:
+                return {"error": e_ag or e_amg}
+
+            actual_g: Optional[float] = None
+            if row_ag is not None:
+                actual_g = row_ag
+            elif row_amg is not None:
+                actual_g = row_amg / 1000.0
+            elif product_count == 1:
+                if top_actual_g is not None:
+                    actual_g = top_actual_g
+                elif top_actual_mg is not None:
+                    actual_g = top_actual_mg / 1000.0
+            elif top_actual_g is not None or top_actual_mg is not None:
+                yield_note = (
+                    "Multiple products present; specify per-row 'actual_g' or 'actual_mg' instead of top-level 'actual_product_g'."
+                )
+
+            if actual_g is not None and theo_g_raw > 0:
+                yp = round((actual_g / theo_g_raw) * 100.0, 2)
                 prod_summary["actual_g"] = actual_g
                 prod_summary["yield_pct"] = yp
                 msg_key, msg_val = _evaluate_yield_message(yp)
@@ -939,26 +1182,29 @@ def audit_table(
 
         audited_rows.append(item)
 
-    solvent_ml = payload.get("solvent_vol_ml")
-    conc_m = round(n_base_rdkit / float(solvent_ml), 4) if solvent_ml else None
+    conc_m = round(n_base_rdkit / solvent_vol_ml, 4) if solvent_vol_ml else None
 
     result: Dict[str, Any] = {
         "ref_name": ref_name,
+        "limiting_reagent": true_lim_row.get("name"),
+        "limiting_1eq_mmol_rdkit": round(n_lim_rdkit, 6),
         "base_1eq_mmol_by_note_mw": round(n_base_note, 6),
         "base_1eq_mmol_by_rdkit_mw": round(n_base_rdkit, 6),
-        "solvent_vol_ml": solvent_ml,
+        "solvent_vol_ml": solvent_vol_ml,
         "substrate_molarity_M": conc_m,
         "rows": audited_rows,
         "theoretical_products": theoretical_products,
     }
     if limiting_reagent_warning:
         result["limiting_reagent_warning"] = limiting_reagent_warning
+    if yield_note:
+        result["yield_note"] = yield_note
 
     if out_dir:
-        r_smis = [it["canon_smiles"] for it in enriched if it.get("role") == "reactant" and it.get("canon_smiles")]
-        p_smis = [it["canon_smiles"] for it in enriched if it.get("role") == "product" and it.get("canon_smiles")]
+        r_smis = [it["canon_smiles"] for it in audited_rows if it.get("role") == "reactant" and it.get("canon_smiles")]
+        p_smis = [it["canon_smiles"] for it in audited_rows if it.get("role") == "product" and it.get("canon_smiles")]
         a_smis = [
-            it["canon_smiles"] for it in enriched
+            it["canon_smiles"] for it in audited_rows
             if it.get("role") in ("agent", "reagent", "catalyst") and it.get("canon_smiles")
         ]
         if r_smis and p_smis:
@@ -974,15 +1220,22 @@ def audit_table(
 
 
 def calculate_stoichiometry(mw: float, mmol: float, actual_g: Optional[float] = None) -> dict:
-    theory_g = round(mmol * 1e-3 * mw, 4)
+    mw_val, e1 = _parse_num(mw, "mw", positive=True)
+    mmol_val, e2 = _parse_num(mmol, "mmol", non_negative=True)
+    act_val, e3 = _parse_num(actual_g, "actual_g", non_negative=True)
+    for err in (e1, e2, e3):
+        if err:
+            return {"error": err}
+
+    theory_g_raw = mmol_val * 1e-3 * mw_val
     res: Dict[str, Any] = {
-        "mw": mw,
-        "mmol": mmol,
-        "theoretical_yield_g": theory_g,
+        "mw": mw_val,
+        "mmol": mmol_val,
+        "theoretical_yield_g": _format_theo_g(theory_g_raw),
     }
-    if actual_g is not None:
-        yield_pct = round((actual_g / theory_g) * 100.0, 2) if theory_g > 0 else 0.0
-        res["actual_yield_g"] = actual_g
+    if act_val is not None:
+        yield_pct = round((act_val / theory_g_raw) * 100.0, 2) if theory_g_raw > 0 else 0.0
+        res["actual_yield_g"] = act_val
         res["yield_percentage"] = yield_pct
         msg_key, msg_val = _evaluate_yield_message(yield_pct)
         if msg_key and msg_val:
@@ -994,7 +1247,7 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    parser = argparse.ArgumentParser(description="Antigravity Chemistry Self-Correction & Preview CLI (v2.1)")
+    parser = argparse.ArgumentParser(description="Antigravity Chemistry Self-Correction & Preview CLI (v2.1.1)")
     sub = parser.add_subparsers(dest="command")
 
     # 1. prep
@@ -1090,12 +1343,16 @@ def main() -> None:
             sub_height=args.sub_height,
         )
     elif args.command == "audit-table":
-        if args.json_file:
-            payload = json.loads(Path(args.json_file).read_text(encoding="utf-8-sig"))
-        elif args.json_str:
-            payload = json.loads(args.json_str)
-        else:
-            print(json.dumps({"error": "Provide --json-file or --json-str"}))
+        try:
+            if args.json_file:
+                payload = json.loads(Path(args.json_file).read_text(encoding="utf-8-sig"))
+            elif args.json_str:
+                payload = json.loads(args.json_str)
+            else:
+                print(json.dumps({"error": "Provide --json-file or --json-str"}))
+                sys.exit(1)
+        except Exception as exc:
+            print(json.dumps({"error": f"Failed to parse JSON input: {exc}"}))
             sys.exit(1)
         res = audit_table(
             payload,
@@ -1110,6 +1367,8 @@ def main() -> None:
         return
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
+    if isinstance(res, dict) and (res.get("valid") is False or "error" in res):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-# Chemical Structure Recognition & Self-Correction Suite (v2.1)
+# Chemical Structure Recognition & Self-Correction Suite (v2.1.1)
 
-[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/enenhengrusty/chem-structure-recognition)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue.svg)](https://github.com/enenhengrusty/chem-structure-recognition)
 [![RDKit](https://img.shields.io/badge/RDKit-2023.9%2B-green.svg)](https://www.rdkit.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -14,9 +14,9 @@
    - 通用化学概念问答直接作答，不触发冗余脚本与画图开销；
    - 具体结构/手写笔记任务在后台静默完成切图、校验与核算，不在最终回复中泄露内部脚本名、流水账步骤或机械来源标签，仅呈现干净的化学结论、内联 PNG 预览图与 SVG 下载链接。
 2. **一步法投料表核账与出图（`audit-table --out-dir --render-each`）**
-   - 单次调用即可完成：SMILES 价态/芳香氢消毒、SMARTS 官能团识别、`note_mw` 偏差排查（支持水合物/常见盐/游离态 vs 盐型 `FREEBASE_VS_SALT_MATCH` /拓扑差）、`mass_mg`/`mass_g`/`vol_ml`/`vol_ul`/`mmol`/`molarity_M` 统一折算、限制性试剂自动识别与偏离预警（`limiting_reagent_warning`）、100% 理论产量与 $>100\%$ 残余溶剂警示，以及反应式与各物料的 ACS 1996 PNG+SVG 渲染。
+   - 单次调用即可完成：SMILES 价态/芳香氢消毒、SMARTS 官能团识别、`note_mw` 偏差排查（支持水合物/常见盐/游离态 vs 盐型 `FREEBASE_VS_SALT_MATCH` /拓扑差）、`mass_mg`/`mass_g`/`vol_ml`/`vol_ul`/`mmol`/`molarity_M` 统一折算（`purity` 需在 `(0, 1]` 区间，如 `0.95` 表示 95%；`stoich` 表示反应方程计量系数，默认 `1.0`，独立于计划投料当量 `eq`）、限制性试剂自动识别与偏离预警（`limiting_reagent_warning`，并按真实限制性试剂核算理论产量）、100% 理论产量与 $>100\%$ 残余溶剂警示，以及反应式与各物料的 ACS 1996 风格（自适应缩放）PNG+SVG 渲染。
 3. **独立 MCS 异构体对齐对比（`compare`）**
-   - 自动计算最大公共子结构（MCS）对齐候选分子骨架并高亮差异原子，判断 `IDENTICAL` / `STEREOISOMERS` / `ISOMERS` / `DIFFERENT_FORMULA`，输出白底对比网格 PNG+SVG。
+   - 自动计算最大公共子结构（MCS）对齐候选分子骨架并高亮差异原子，判定 `IDENTICAL` / `STEREOISOMERS` / `TAUTOMERS` / `ISOMERS` / `DIFFERENT_FORMULA`，输出白底对比网格 PNG+SVG。
 4. **可选联动 `chemistry` 插件**
    - `chem_cli.py` 本身**100% 独立运行**；若宿主环境安装了 `chemistry` 插件，可进一步联动：
      - 反应原子守恒 → `verify_atom_conservation.py`
